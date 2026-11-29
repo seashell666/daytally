@@ -1,9 +1,13 @@
 package com.beike.daytally
 
 import android.content.Context
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Looper
 import com.beike.daytally.model.Metric
 import com.beike.daytally.muscle.MusclePolicy
 import com.beike.daytally.sync.SyncConfig
+import com.beike.daytally.sync.SyncManager
 import com.beike.daytally.sync.SyncStore
 import com.beike.daytally.util.C
 import org.json.JSONObject
@@ -35,7 +39,39 @@ class Repo private constructor(private val ctx: Context) {
     val todayIdx = N - 1
     private val fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd")
 
+    /* ---------- 落盘线程（1.4.2） ----------
+       旧版每点一下就在主线程整文件重写 daytally.json，还要连带刷一遍桌面组件。
+       连点时主线程被磁盘 IO + 远程视图绘制塞满，数字和音效就全卡在后面。
+       现在：内存改完立刻返回，120ms 内的多次改动合并成一次写盘，放在后台线程做。 */
+    private val persistThread by lazy { HandlerThread("daytally-persist").apply { start() } }
+    private val persist by lazy { Handler(persistThread.looper) }
+    private val main by lazy { Handler(Looper.getMainLooper()) }
+    private val writeRunnable = Runnable { writeFile() }
+
     init { load() }
+
+    /** 合并写盘：120ms 内再点，重新计时，只写最后一次 */
+    fun saveSoon(delayMs: Long = 120L) {
+        runCatching {
+            persist.removeCallbacks(writeRunnable)
+            persist.postDelayed(writeRunnable, delayMs)
+        }
+    }
+
+    /**
+     * 立刻把当前内存写盘，写完回调到主线程。
+     * 桌面广播用它在写盘完成后才 finish()，避免进程被系统回收时丢掉刚点的这一下。
+     */
+    fun flushAsync(onDone: (() -> Unit)? = null) {
+        runCatching {
+            persist.removeCallbacks(writeRunnable)
+            persist.post {
+                runCatching { SyncStore.flushBlocking(ctx) }
+                runCatching { writeFile() }
+                if (onDone != null) main.post(onDone)
+            }
+        }
+    }
 
     /**
      * 跨天后重建 30 天窗口。
@@ -87,7 +123,7 @@ class Repo private constructor(private val ctx: Context) {
                没配后端（纯本地版）保留原来的演示种子，方便看完整曲线。 */
             if (SyncConfig.enabled(ctx)) {
                 defs.forEach { metrics[it.key] = it }
-                save()
+                writeFile()
                 return
             }
             val seed = seed()
@@ -97,7 +133,7 @@ class Repo private constructor(private val ctx: Context) {
                 }
             }
             defs.forEach { metrics[it.key] = it }
-            save()
+            writeFile()
             return
         }
         val root = JSONObject(file.readText(Charsets.UTF_8))
@@ -133,6 +169,15 @@ class Repo private constructor(private val ctx: Context) {
 
     @Synchronized
     fun save() {
+        writeFile()
+        /* 落盘后让桌面组件在后台合并刷新一次：App 里改了数字/名字，桌面不能停在旧值。
+           1.4.2 起不再在 save() 里同步 refreshAll —— 旧版每敲一个字都重画 6 个组件。 */
+        runCatching { com.beike.daytally.widget.WidgetRefresh.scheduleRefreshAll(ctx) }
+    }
+
+    /** 只写文件，不碰桌面组件。连点走这里（saveSoon / flushAsync）。 */
+    @Synchronized
+    private fun writeFile() {
         val root = JSONObject()
         val mj = JSONObject()
         metrics.values.forEach { m ->
@@ -146,9 +191,6 @@ class Repo private constructor(private val ctx: Context) {
         }
         root.put("metrics", mj)
         ctx.filesDir.resolve(FILE).writeText(root.toString(), Charsets.UTF_8)
-
-        /* 落盘成功就顺手把桌面组件刷一遍：App 里改了数字，桌面不能还停在旧的 */
-        runCatching { com.beike.daytally.widget.WidgetRefresh.refreshAll(ctx) }
     }
 
     // ---------- 取值与统计 ----------
@@ -207,25 +249,48 @@ class Repo private constructor(private val ctx: Context) {
         if (dec == 0) v.toInt().toString() else String.format("%.1f", v)
 
     // ---------- 写操作 ----------
-    @Synchronized
+    /**
+     * 加一组。1.4.2 的改动：
+     *  - 事件只进内存队列（SyncStore.recordCounter 内部合并写盘）；
+     *  - 数据只改内存，落盘交给 saveSoon() 合并到后台线程；
+     *  - 桌面组件只刷被点的这一块（大卡在后台节流刷新），不再整页重画。
+     * 这三步原来是同步做完的，连点时主线程全堵在这里。
+     */
     fun addGroup(m: Metric) {
-        if (isDone(m)) return
-        if (todayRaw(m) >= 99) return
-        val day = todayStr()
-        /* 先记动作再改本地值：即使随后落盘失败，服务端也还能按动作恢复；
-           动作带 id，重复上传不会多算一组。 */
-        SyncStore.recordCounter(ctx, m.key, day, 1)
-        m.data[day] = todayRaw(m) + 1
-        save()
+        var changed = false
+        synchronized(this) {
+            if (isDone(m)) return
+            if (todayRaw(m) >= 99) return
+            val day = todayStr()
+            /* 先记动作再改本地值：即使随后落盘失败，服务端也还能按动作恢复；
+               动作带 id，重复上传不会多算一组。 */
+            SyncStore.recordCounter(ctx, m.key, day, 1)
+            m.data[day] = todayRaw(m) + 1
+            changed = true
+        }
+        if (changed) {
+            saveSoon()
+            com.beike.daytally.widget.WidgetRefresh.onCountChanged(ctx, m.key)
+            /* 同步请求集中在这里：App 内点、桌面点都走同一处。
+               SyncManager 自己有 1.8 秒合并窗口，连点 20 下也只会发一两次请求。 */
+            runCatching { SyncManager.request(ctx, "counter") }
+        }
     }
 
-    @Synchronized
     fun removeGroup(m: Metric) {
-        if (todayRaw(m) <= 0) return
-        val day = todayStr()
-        SyncStore.recordCounter(ctx, m.key, day, -1)
-        m.data[day] = todayRaw(m) - 1
-        save()
+        var changed = false
+        synchronized(this) {
+            if (todayRaw(m) <= 0) return
+            val day = todayStr()
+            SyncStore.recordCounter(ctx, m.key, day, -1)
+            m.data[day] = todayRaw(m) - 1
+            changed = true
+        }
+        if (changed) {
+            saveSoon()
+            com.beike.daytally.widget.WidgetRefresh.onCountChanged(ctx, m.key)
+            runCatching { SyncManager.request(ctx, "counter") }
+        }
     }
 
     /** 肌肉重量是“设置值”，按测量发生日记录；同步时按动作时间取最新，不和计数事件相加。 */

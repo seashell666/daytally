@@ -3,23 +3,26 @@ package com.beike.daytally.widget
 import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.util.Log
 import android.widget.RemoteViews
 import com.beike.daytally.MainActivity
 import com.beike.daytally.R
 import com.beike.daytally.Repo
 import com.beike.daytally.Sound
-import com.beike.daytally.sync.SyncManager
 import com.beike.daytally.util.C
 import com.beike.daytally.util.Ui
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 1×1 桌面方块组件。每个计数项目一个子类 receiver，绑定固定 key。
@@ -37,6 +40,8 @@ open class WidgetProvider(private val key: String) : AppWidgetProvider() {
         private const val HOLD_VIBRATE_AMPLITUDE = 200
         private const val EXTRA_PAGE = "page"
         private const val EXTRA_METRIC = "metric"
+        /** 广播的兜底收尾定时器：复用同一个，别为每次点击 new 一个 Handler */
+        private val MAIN = Handler(Looper.getMainLooper())
         private val STEP_RES = intArrayOf(
             R.drawable.bg_step_0, R.drawable.bg_step_1, R.drawable.bg_step_2, R.drawable.bg_step_3,
             R.drawable.bg_step_4, R.drawable.bg_step_5, R.drawable.bg_step_6, R.drawable.bg_step_7
@@ -112,39 +117,66 @@ open class WidgetProvider(private val key: String) : AppWidgetProvider() {
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
         when (intent.action) {
-            ACTION_ADD -> {
-                val pending = goAsync()
-                val k = intent.getStringExtra(EXTRA_KEY) ?: key
-                val repo = Repo.get(context).also { it.ensureToday() }
-                repo.metric(k).let { repo.addGroup(it) }
-                /* 震动统一放在这里：Vector 钩子拦到点击会发这条广播，没拦到时
-                   RemoteViews 的原生 PendingIntent 也发同一条广播，两条路径都必有反馈。 */
-                vibrate(context, TAP_VIBRATE_MS, TAP_VIBRATE_AMPLITUDE)
-                /* 音效在 App 侧放（后台不受限）；震动统一由 WidgetProvider 发，避免两条路径重复 */
-                Sound.get(context).add()
-                /* 点方块同时把大卡切到这个项目：两者是一套东西，原型里就是这么联动的 */
-                WeekWidget.setCurrentKey(context, k)
-                refreshAll(context)
-                WidgetRefresh.notifyApp(context)
-                /* recordCounter 已触发一次同步；这里再挂一个 goAsync 回调，
-                   保证广播进程活到网络回包，而不是点完就被系统回收。 */
-                SyncManager.request(context, "widget_add", pending::finish, urgent = true)
-            }
-            ACTION_REMOVE -> {
-                val pending = goAsync()
-                /* 来自 Vector 模块：桌面上长按方块 = 退一组 */
-                val k = intent.getStringExtra(EXTRA_KEY) ?: key
-                val repo = Repo.get(context).also { it.ensureToday() }
-                repo.metric(k).let { repo.removeGroup(it) }
-                vibrate(context, HOLD_VIBRATE_MS, HOLD_VIBRATE_AMPLITUDE)
-                Sound.get(context).remove()
-                /* 减组同样把大卡切到这个项目——加/减是同一套联动，原型里不区分 */
-                WeekWidget.setCurrentKey(context, k)
-                refreshAll(context)
-                WidgetRefresh.notifyApp(context)
-                SyncManager.request(context, "widget_remove", pending::finish, urgent = true)
-            }
+            ACTION_ADD -> handleTap(context, intent, add = true)
+            ACTION_REMOVE -> handleTap(context, intent, add = false)
         }
+    }
+
+    /**
+     * 1.4.2 的点击处理顺序（旧版是反的，所以连点时音效/震动总是最后一个到）：
+     *  1. 先震、先响 —— 不碰数据、不画组件，用户手指刚抬起就有反馈；
+     *  2. 数据只改内存，桌面只刷被点的这一块；
+     *  3. 写盘合并到后台（120ms），写完才让系统回收这次广播；
+     *  4. 网络同步交给 SyncManager 的 1.8 秒合并窗口，不再每点一次发一个请求。
+     * 旧版在这里同步做了：整文件写两次、所有组件重画两遍、还立刻发一次同步。
+     */
+    private fun handleTap(context: Context, intent: Intent, add: Boolean) {
+        val t0 = SystemClock.uptimeMillis()
+        val k = intent.getStringExtra(EXTRA_KEY) ?: key
+
+        /* 1. 反馈先走：震动 + 音效都不依赖后面的数据和绘制 */
+        runCatching {
+            vibrate(
+                context,
+                if (add) TAP_VIBRATE_MS else HOLD_VIBRATE_MS,
+                if (add) TAP_VIBRATE_AMPLITUDE else HOLD_VIBRATE_AMPLITUDE
+            )
+        }
+        runCatching {
+            /* 桌面这条路径由上面统一发震，音效就不再自带 12ms，避免一次点击震两下 */
+            if (add) Sound.get(context).add(withHaptic = false) else Sound.get(context).remove()
+        }
+        val fxDone = SystemClock.uptimeMillis()
+
+        val pending = goAsync()
+        val repo = Repo.get(context).also { it.ensureToday() }
+        val m = runCatching { repo.metric(k) }.getOrNull()
+
+        /* 1.4.4：先切项目，再改数据。
+           旧顺序是 addGroup 内部先刷大卡、之后才 setCurrentKey，大卡会先按旧项目画一次，
+           再被 400ms 节流挡住，切页最多慢 400ms。切页必须立即，数字变化可以等合并窗口。 */
+        val switched = WeekWidget.currentKey(context) != k
+        if (switched) WeekWidget.setCurrentKey(context, k)
+
+        if (m != null) {
+            if (add) repo.addGroup(m) else repo.removeGroup(m)
+        }
+        /* 项目变化绕开 400ms 节流，立即重画一次大卡；数字变化仍走原来的合并窗口 */
+        if (switched) WidgetRefresh.refreshWeekNow(context)
+
+
+        /* 3. 本地写盘完成后结束广播（另加 1.5s 兜底，避免任何异常场景把广播挂住） */
+        val done = AtomicBoolean(false)
+        val finish = {
+            if (done.compareAndSet(false, true)) runCatching { pending.finish() }
+        }
+        repo.flushAsync { finish() }
+        MAIN.postDelayed({ finish() }, 1500L)
+
+        Log.i(
+            "DTPERF",
+            "${if (add) "add" else "remove"} key=$k fx=${fxDone - t0}ms handler=${SystemClock.uptimeMillis() - t0}ms"
+        )
     }
 
     override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) {
@@ -185,21 +217,6 @@ open class WidgetProvider(private val key: String) : AppWidgetProvider() {
                 @Suppress("DEPRECATION")
                 vib.vibrate(effect)
             }
-        }
-    }
-
-    /** 刷新自己这类方块，并连带刷新大卡（数据变了、选中项目也可能变了） */
-    private fun refreshAll(context: Context) {
-        val repo = Repo.get(context).also { it.ensureToday() }
-        val manager = AppWidgetManager.getInstance(context)
-        val cn = ComponentName(context, javaClass)
-        manager.getAppWidgetIds(cn).forEach { render(context, manager, repo, it) }
-
-        val weekCn = ComponentName(context, WeekWidget::class.java)
-        manager.getAppWidgetIds(weekCn).forEach { id ->
-            manager.updateAppWidget(
-                id, WeekWidget.buildCard(context, repo, WeekWidget.currentKey(context))
-            )
         }
     }
 }

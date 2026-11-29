@@ -1,6 +1,5 @@
 package com.beike.daytally.xposed
 
-import android.animation.ValueAnimator
 import android.appwidget.AppWidgetHost
 import android.appwidget.AppWidgetHostView
 import android.appwidget.AppWidgetManager
@@ -10,19 +9,21 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.widget.RemoteViews
+import android.graphics.Bitmap
+import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.os.SystemClock
+import android.view.Choreographer
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
-import android.view.animation.LinearInterpolator
 import android.view.animation.PathInterpolator
+import android.widget.RemoteViews
 import android.widget.TextView
-import androidx.core.animation.doOnEnd
 import java.util.concurrent.atomic.AtomicInteger
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
@@ -53,6 +54,8 @@ class DayTallyXposed : IXposedHookLoadPackage {
         private const val ACTION_HOOK_SWITCH = "com.beike.daytally.HOOK_SWITCH"
         /** 钩子活着的信号：桌面进程加载到本模块、或成功处理了一次长按，就给 App 发心跳 */
         private const val ACTION_HOOK_ALIVE = "com.beike.daytally.HOOK_ALIVE"
+        /** 只用来把 App 进程叫醒的空广播：HookStateReceiver 收到后什么都不做，不改任何状态 */
+        private const val ACTION_WARMUP = "com.beike.daytally.WARMUP"
         private const val HOOK_TOKEN = "daytally-hook-v1"
         private const val EXTRA_KEY = "metric_key"
         private const val TAG = "DayTally"
@@ -80,6 +83,8 @@ class DayTallyXposed : IXposedHookLoadPackage {
         @Volatile private var lastScan = 0L
         @Volatile private var lastEvt = 0L
         @Volatile private var lastHit = 0L
+        /** 1.4.2：上次叫醒 App 进程的时间（30 秒节流，别把进程反复拉起） */
+        @Volatile private var lastWarmAt = 0L
 
         /** 每一轮按压的唯一编号：旧计时器到点时编号对不上就作废，修掉连点误减组 */
         private val pressToken = AtomicInteger(0)
@@ -241,13 +246,38 @@ class DayTallyXposed : IXposedHookLoadPackage {
         }
 
         /** 按 appWidgetId 反查方块 key（不依赖 View 在不在树里） */
+        /**
+         * 1.4.2：id → key 缓存。
+         * 旧版每次按下都要对着 28 个宿主逐个跨进程查 getAppWidgetInfo，这一下就是几毫秒，
+         * 手指刚落下先卡在这里，后面的缩小动画和声音自然慢半拍。
+         * 组件 id 和 provider 的对应关系一旦建立就不会变，缓存起来即可。
+         */
+        private val idKeyCache = HashMap<Int, String>()
+        private val idNotOurs = HashSet<Int>()
+
         private fun keyOfHostId(ctx: Context, id: Int): String? {
             if (id < 0) return null
-            val info = runCatching { AppWidgetManager.getInstance(ctx).getAppWidgetInfo(id) }.getOrNull() ?: return null
-            val provider = info.provider?.className ?: return null
-            if (!provider.startsWith("$SELF_PKG.widget.")) return null
-            return keyOf(provider)
+            synchronized(idKeyCache) {
+                idKeyCache[id]?.let { return it }
+                if (id in idNotOurs) return null
+            }
+            val info = runCatching { AppWidgetManager.getInstance(ctx).getAppWidgetInfo(id) }.getOrNull()
+            val provider = info?.provider?.className
+            val k = if (provider != null && provider.startsWith("$SELF_PKG.widget.")) keyOf(provider) else null
+            synchronized(idKeyCache) {
+                if (k != null) idKeyCache[id] = k else idNotOurs.add(id)
+            }
+            return k
         }
+
+        /** 组件增删后清掉对应缓存，避免 id 被复用时认错 */
+        private fun invalidateIdCache(id: Int) {
+            synchronized(idKeyCache) {
+                idKeyCache.remove(id)
+                idNotOurs.remove(id)
+            }
+        }
+
 
         /**
          * 按屏幕坐标反查已登记的方块容器。
@@ -265,8 +295,8 @@ class DayTallyXposed : IXposedHookLoadPackage {
             val loc = IntArray(2)
             var best: Pair<String, View>? = null
             var bestD = Float.MAX_VALUE
-            val dbg = StringBuilder()
-            for ((hv, id) in hostViews.entries.toList()) {
+            /* 1.4.2：key 走缓存，循环里不再逐个跨进程查询，也不再拼每个宿主的调试字符串 */
+            for ((hv, id) in hostViews.entries) {
                 val h = hv ?: continue
                 if (h.visibility != View.VISIBLE) continue
                 val k = keyOfHostId(ctx, id) ?: continue
@@ -280,19 +310,17 @@ class DayTallyXposed : IXposedHookLoadPackage {
                 val b = t + gh
                 val inside = sx >= l - HIT_SLOP && sx <= r + HIT_SLOP &&
                         sy >= t - HIT_SLOP && sy <= b + HIT_SLOP
-                val cx = l + w / 2f
-                val cy = t + gh / 2f
-                val d = Math.hypot((sx - cx).toDouble(), (sy - cy).toDouble()).toFloat()
-                dbg.append("$k@${cx.toInt()},${cy.toInt()}${if (inside) " in" else ""} d=${d.toInt()};")
-                if (inside && d < bestD) {
+                if (!inside) continue
+                val d = Math.hypot((sx - (l + w / 2f)).toDouble(), (sy - (t + gh / 2f)).toDouble()).toFloat()
+                if (d < bestD) {
                     bestD = d
                     best = k to h
                 }
             }
             val now = SystemClock.uptimeMillis()
-            if (now - lastScan > 300) {
+            if (now - lastScan > 1000) {
                 lastScan = now
-                log("SCAN raw=${sx.toInt()},${sy.toInt()} hit=${best?.first} $dbg")
+                log("SCAN raw=${sx.toInt()},${sy.toInt()} hit=${best?.first}")
             }
             return best
         }
@@ -574,139 +602,256 @@ class DayTallyXposed : IXposedHookLoadPackage {
         }
 
         /**
-         * 浮动数字：自绘 + 白色描边，四个方块走同一套代码，保证样式完全一致。
-         * 动效复刻 HTML floatText：0% scale .65/op0 → 22% scale 1.1/上移 95%/op1
-         * → 100% scale 1/上移 200%/op0，总 760ms，分段缓动 cubic-bezier(.22,.61,.36,1)。
+         * 浮动数字：1.2.4–1.4.1 的骨架原样复刻，1.4.4 只加 B 增强（微错位 / 轻旋转 / 淡柔光）。
+         *
+         * 旧版每个字一个铺满屏幕的 View + 一个 ValueAnimator；1.4.4 改成：
+         * 整层只有一张透明画布（FloatLayer），所有字画在同一个 Canvas 上，
+         * 字形预渲染成小 Bitmap 缓存，逐帧只失效每个字的小矩形。
+         * 这样 20 连点时不再创建 20 个 View/Animator，每一下都能出字，
+         * 也不会因为主线程对象太多把桌面拖卡。
          */
-        private class FloatNumView(ctx: Context) : View(ctx) {
-            var text: String = ""
-            var fillColor: Int = Color.RED
-            var anchorX = 0f
-            var anchorY = 0f
-            private var textW = 0f
-            private var textH = 0f
-            private var ascent = 0f
-            private val ease = PathInterpolator(0.22f, 0.61f, 0.36f, 1f)
-            private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.FILL
-                typeface = Typeface.DEFAULT_BOLD
-            }
-            private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.STROKE
-                typeface = Typeface.DEFAULT_BOLD
-                color = Color.WHITE
-                strokeWidth = 2f * 2.625f      // 2px @ HTML 基准换算到真机 px
-                strokeJoin = Paint.Join.ROUND
-            }
-            private var t = 0f
-            private var running = false
+        private const val FLOAT_DURATION_MS = 760L
+        private const val FLOAT_START_Y = 200f
+        private const val FLOAT_RENDER_SCALE = 1.25f
+        private const val FLOAT_ENHANCE = true
 
-            fun measureText(sizePx: Float) {
-                fill.textSize = sizePx
-                stroke.textSize = sizePx
-                fill.color = fillColor
-                textW = fill.measureText(text)
-                val fm = fill.fontMetrics
-                ascent = fm.ascent
-                textH = fm.descent - fm.ascent
-            }
+        /** B 增强的确定性微错位：不是随机抖动，按连点序号循环，观感稳定 */
+        private val FLOAT_JX = floatArrayOf(-6f, 0f, 6f, -3f, 3f, -5f, 5f, 0f)
+        private val FLOAT_JY = floatArrayOf(-3f, 2f, -1f, 3f, 0f, -2f, 1f)
+        private val FLOAT_ROT = floatArrayOf(-3f, 2f, -1f, 3f, 0f, -2f, 1f)
+        private val FLOAT_EASE = PathInterpolator(0.22f, 0.61f, 0.36f, 1f)
+        private val floatBmpCache = HashMap<String, Bitmap>()
+        private var floatLayer: FloatLayer? = null
+        private var floatSeq = 0
 
-            fun progress(v: Float) {
-                t = v
-                /* 只失效文字所在的小矩形：铺满整屏的 View 若每帧全屏重绘，
-                   桌面上会明显掉帧，看起来就"僵"。 */
-                val (sc0, dy0, _) = keyframe(t)
-                val halfW = textW * sc0 / 2f + stroke.strokeWidth + 4f
-                val halfH = textH * sc0 / 2f + stroke.strokeWidth + 4f
-                invalidate(
-                    (anchorX - halfW).toInt(),
-                    (anchorY + dy0 - halfH).toInt(),
-                    (anchorX + halfW).toInt(),
-                    (anchorY + dy0 + halfH).toInt()
-                )
-            }
-
-            override fun onDraw(canvas: Canvas) {
-                if (text.isEmpty() || textH <= 0f) return
-                val (sc, dy, op) = keyframe(t)
-                canvas.save()
-                canvas.translate(anchorX, anchorY + dy)
-                canvas.scale(sc, sc)
-                val a = (op.coerceIn(0f, 1f) * 255f).toInt()
-                stroke.alpha = a
-                fill.alpha = a
-                val x = -textW / 2f
-                val baseline = -ascent - textH / 2f     // 文字垂直中心对齐 (0,0)
-                canvas.drawText(text, x, baseline, stroke)
-                canvas.drawText(text, x, baseline, fill)
-                canvas.restore()
-            }
-
-            /** t∈[0,1] → (scale, 上移距离(以文字高为基准), 透明度) */
-            private fun keyframe(t: Float): Triple<Float, Float, Float> {
-                return if (t <= 0.22f) {
-                    val u = ease.getInterpolation((t / 0.22f).coerceIn(0f, 1f))
-                    Triple(lerp(0.65f, 1.1f, u), lerp(0f, -0.95f, u) * textH, u)
-                } else {
-                    val u = ease.getInterpolation(((t - 0.22f) / 0.78f).coerceIn(0f, 1f))
-                    Triple(lerp(1.1f, 1.0f, u), lerp(-0.95f, -2.0f, u) * textH, 1f - u)
-                }
-            }
+        private class FloatParticle(
+            val bmp: Bitmap,
+            val motionH: Float,
+            val anchorX: Float,
+            val anchorY: Float,
+            val rotation: Float,
+            val startAt: Long
+        ) {
+            val tmp = Rect()
+            val last = Rect()
+            var scale = 1f
+            var dy = 0f
+            var alpha = 1f
 
             private fun lerp(a: Float, b: Float, u: Float) = a + (b - a) * u
 
-            fun start() {
-                if (running) return
-                running = true
-                val anim = ValueAnimator.ofFloat(0f, 1f).apply {
-                    duration = 760L
-                    interpolator = android.view.animation.LinearInterpolator()
-                    addUpdateListener { progress(it.animatedValue as Float) }
+            private fun update(t: Float) {
+                if (t <= 0.22f) {
+                    val u = FLOAT_EASE.getInterpolation((t / 0.22f).coerceIn(0f, 1f))
+                    scale = lerp(0.65f, 1.1f, u)
+                    dy = lerp(0f, -0.95f, u) * motionH
+                    alpha = u
+                } else {
+                    val u = FLOAT_EASE.getInterpolation(((t - 0.22f) / 0.78f).coerceIn(0f, 1f))
+                    scale = lerp(1.1f, 1.0f, u)
+                    dy = lerp(-0.95f, -2.0f, u) * motionH
+                    alpha = 1f - u
                 }
-                anim.doOnEnd {
-                    runCatching { (parent as? ViewGroup)?.removeView(this@FloatNumView) }
-                }
-                anim.start()
+            }
+
+            fun isDone(now: Long): Boolean = now - startAt >= FLOAT_DURATION_MS
+
+            fun boundsAt(now: Long, out: Rect) {
+                val t = ((now - startAt).toFloat() / FLOAT_DURATION_MS).coerceIn(0f, 1f)
+                update(t)
+                /* 旋转只有 ±3°，用外接圆半径足够盖住整块 Bitmap；比精确包围盒省一次三角计算 */
+                val half = maxOf(bmp.width, bmp.height) * (scale / FLOAT_RENDER_SCALE) * 0.75f + 4f
+                val cx = anchorX
+                val cy = anchorY + dy
+                out.set(
+                    (cx - half).toInt(), (cy - half).toInt(),
+                    (cx + half).toInt(), (cy + half).toInt()
+                )
+            }
+
+            fun draw(canvas: Canvas, now: Long, paint: Paint) {
+                val t = ((now - startAt).toFloat() / FLOAT_DURATION_MS).coerceIn(0f, 1f)
+                if (t >= 1f) return
+                update(t)
+                if (alpha <= 0f) return
+                canvas.save()
+                canvas.translate(anchorX, anchorY + dy)
+                if (rotation != 0f) canvas.rotate(rotation)
+                val s = scale / FLOAT_RENDER_SCALE
+                canvas.scale(s, s)
+                paint.alpha = (alpha.coerceIn(0f, 1f) * 255f).toInt()
+                canvas.drawBitmap(bmp, -bmp.width / 2f, -bmp.height / 2f, paint)
+                canvas.restore()
             }
         }
 
         /**
-         * 浮动数字的锚点直接用「手指按下的屏幕坐标」。
-         * 不用 host.getLocationOnScreen：MIUI 桌面在页面切换/缩放时这个 API 的 y 会算错
-         * （实测 x 正确、y 少 400~500px，导致字飘到大卡上）。
+         * 预渲染一张带白色描边、淡柔光的小 Bitmap。
+         * 只在这个字第一次出现时创建，之后每帧只是 drawBitmap，不再逐帧 drawText + 描边。
          */
-        private fun floatText(root: View, host: View, text: String, color: Int, sx: Float, sy: Float) {
-            /* 必须挂到窗口最外层（DecorView），这样画布坐标才等于屏幕坐标；
+        private fun floatBitmap(ctx: Context, text: String, color: Int, sizePx: Float): Bitmap {
+            val density = ctx.resources.displayMetrics.density
+            val key = "$text|$color|${sizePx.toInt()}|$FLOAT_ENHANCE|$density"
+            floatBmpCache[key]?.let { return it }
+
+            val renderSize = sizePx * FLOAT_RENDER_SCALE
+            val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                typeface = Typeface.DEFAULT_BOLD
+                textSize = renderSize
+                this.color = color
+            }
+            val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                typeface = Typeface.DEFAULT_BOLD
+                textSize = renderSize
+                this.color = Color.WHITE
+                strokeWidth = 2f * density * FLOAT_RENDER_SCALE
+                strokeJoin = Paint.Join.ROUND
+            }
+            val shadow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                typeface = Typeface.DEFAULT_BOLD
+                textSize = renderSize
+                this.color = 0x40000000
+                maskFilter = BlurMaskFilter(3f * density, BlurMaskFilter.Blur.NORMAL)
+            }
+
+            val tw = fill.measureText(text)
+            val fm = fill.fontMetrics
+            val th = fm.descent - fm.ascent
+            val pad = stroke.strokeWidth / 2f + 4f * density
+            val w = (tw + pad * 2f).toInt().coerceAtLeast(1)
+            val h = (th + pad * 2f).toInt().coerceAtLeast(1)
+            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val c = Canvas(bmp)
+            val x = pad
+            val baseline = pad - fm.ascent
+
+            if (FLOAT_ENHANCE) {
+                /* 很淡的暗色柔光，垫在字后面让它在浅色壁纸上更醒目，不抢白描边的干净感 */
+                c.drawText(text, x + 1.2f * density, baseline + 2f, shadow)
+            }
+            c.drawText(text, x, baseline, stroke)
+            c.drawText(text, x, baseline, fill)
+            floatBmpCache[key] = bmp
+            return bmp
+        }
+
+        /** 一张透明画布，所有浮动字共用；逐帧只失效脏矩形，不重绘整屏 */
+        private class FloatLayer(ctx: Context) : View(ctx) {
+            private val particles = ArrayList<FloatParticle>(32)
+            private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            private val choreographer = Choreographer.getInstance()
+            private var running = false
+
+            private val frameCallback = object : Choreographer.FrameCallback {
+                override fun doFrame(frameTimeNanos: Long) {
+                    if (!running) return
+                    tick(frameTimeNanos / 1_000_000L)
+                }
+            }
+
+            init {
+                layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+                setWillNotDraw(false)
+                isClickable = false
+                isFocusable = false
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                /* 始终可见：空列表时用一次全屏 invalidate 把旧像素擦干净。
+                   以前这里切成 INVISIBLE，脏矩形还没画就被隐藏，最后几帧会留成鬼影。 */
+                visibility = VISIBLE
+            }
+
+            fun spawn(p: FloatParticle) {
+                particles.add(p)
+                val now = SystemClock.uptimeMillis()
+                p.boundsAt(now, p.last)
+                if (!running) {
+                    running = true
+                    choreographer.postFrameCallback(frameCallback)
+                }
+                invalidate(p.last)
+            }
+
+            private fun tick(now: Long) {
+                var dirty: Rect? = null
+                val it = particles.iterator()
+                while (it.hasNext()) {
+                    val p = it.next()
+                    p.boundsAt(now, p.tmp)
+                    if (dirty == null) dirty = Rect(p.tmp) else dirty.union(p.tmp)
+                    dirty.union(p.last)
+                    p.last.set(p.tmp)
+                    if (p.isDone(now)) it.remove()
+                }
+                if (dirty != null) invalidate(dirty)
+                if (particles.isEmpty()) {
+                    running = false
+                    /* 必须在还可见时整层重绘一次，否则最后一帧的脏矩形不会把旧字擦掉 */
+                    invalidate()
+                } else {
+                    choreographer.postFrameCallback(frameCallback)
+                }
+            }
+
+            override fun onDraw(canvas: Canvas) {
+                if (particles.isEmpty()) return
+                val now = SystemClock.uptimeMillis()
+                for (p in particles) p.draw(canvas, now, bitmapPaint)
+            }
+        }
+
+        private fun ensureFloatLayer(root: View): FloatLayer? {
+            /* 必须挂到窗口最外层（DecorView），画布坐标才等于屏幕坐标；
                挂到 DragContainerLayout 这类内层容器，它的 top 不为 0，字会整体上移。 */
-            val parent = ((root.rootView ?: root)) as? ViewGroup ?: return
-            val ctx = parent.context ?: return
-            val v = FloatNumView(ctx).apply {
-                this.text = text
-                this.fillColor = color
+            val parent = ((root.rootView ?: root)) as? ViewGroup ?: return null
+            val ctx = parent.context ?: return null
+            val old = floatLayer
+            if (old != null && old.parent === parent) {
+                parent.bringChildToFront(old)
+                return old
             }
-            val sizePx = 21f * 2.625f           // HTML 18px × 1.1755 ≈ 21dp
-            v.measureText(sizePx)
-            /* 直接用屏幕坐标：DecorView 级浮层，parent 原点就是屏幕原点。
-               不要减 parent.getLocationOnScreen —— 实测桌面窗口这个值不是 0，
-               会把字拉到大卡上。 */
-            v.anchorX = sx
-            /* 方块顶 = 手指 y 往上推 200px（方块高 ~267，等于落在方块上沿略上方） */
-            v.anchorY = sy - 200f
-            log("FLOAT anchor=${v.anchorX.toInt()},${v.anchorY.toInt()} hh=${host.height} ph=${parent.height} pt=${parent.top}")
-            /* 铺满整屏：绘制坐标直接用屏幕坐标，父容器的 clipChildren 才不会把飘出去的字裁掉 */
-            v.layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
+            if (old != null) (old.parent as? ViewGroup)?.removeView(old)
+            val fresh = FloatLayer(ctx)
+            parent.addView(fresh)
+            parent.bringChildToFront(fresh)
+            floatLayer = fresh
+            return fresh
+        }
+
+        /**
+         * 浮动数字的锚点直接用「手指按下的屏幕坐标」。
+         *
+         * 1.2.4–1.4.1 原参数：anchorX=sx、anchorY=sy-200px；
+         * 1.4.2 改成宿主方块中心/上 1/3，导致固定位置、偏低、最高点变矮、范围变窄。
+         * 1.4.4 回退到旧锚点，并在此基础上加 B 增强的 ±6px / ±4px 微错位与 ±3° 轻旋转。
+         */
+        @Suppress("UNUSED_PARAMETER")
+        private fun floatText(root: View, host: View, text: String, color: Int, sx: Float, sy: Float) {
+            val layer = ensureFloatLayer(root) ?: return
+            val ctx = layer.context
+            val sizePx = 21f * ctx.resources.displayMetrics.density
+            val bmp = floatBitmap(ctx, text, color, sizePx)
+            val density = ctx.resources.displayMetrics.density
+            val motionH = bmp.height.toFloat() / FLOAT_RENDER_SCALE - 8f * density
+            val seq = floatSeq++
+            val jx = if (FLOAT_ENHANCE) FLOAT_JX[seq % FLOAT_JX.size] else 0f
+            val jy = if (FLOAT_ENHANCE) FLOAT_JY[seq % FLOAT_JY.size] else 0f
+            val rot = if (FLOAT_ENHANCE) FLOAT_ROT[seq % FLOAT_ROT.size] else 0f
+            layer.spawn(
+                FloatParticle(
+                    bmp = bmp,
+                    motionH = motionH,
+                    anchorX = sx + jx,
+                    anchorY = sy - FLOAT_START_Y + jy,
+                    rotation = rot,
+                    startAt = SystemClock.uptimeMillis()
+                )
             )
-            v.setWillNotDraw(false)
-            v.isClickable = false
-            v.isFocusable = false
-            v.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-            runCatching {
-                parent.addView(v)
-                parent.bringChildToFront(v)
-            }
-            v.start()
         }
 
         private fun Int.dp(): Float = this * 2.625f
@@ -772,11 +917,11 @@ class DayTallyXposed : IXposedHookLoadPackage {
                     }
                     if (!inside) return
 
+                    warmApp(ctx)
                     beginPress(key, host, v, ev, ctx)
                     param.result = true
                     squash(host)
-                    log("HIT key=$key src=$src layer=${v.javaClass.simpleName}")
-                }
+                    log("HIT key=$key src=$src layer=${v.javaClass.simpleName}")                }
 
                 MotionEvent.ACTION_MOVE -> {
                     if (pressKey == null) return
@@ -951,6 +1096,27 @@ class DayTallyXposed : IXposedHookLoadPackage {
             }
         }
 
+        /**
+         * 1.4.2：把 App 进程提前叫醒。实测冷进程第一次点方块，音效/震动要等系统把
+         * com.beike.daytally 进程拉起来（约 230ms），而方块缩放和浮字在桌面进程里是瞬时的，
+         * 看起来就是“手点了、数字动了，声音和震动慢半拍”。桌面一回到前台就发一条
+         * 空广播（HookStateReceiver 不认这个 action，只起到启动进程的作用），
+         * 用户再点方块时音效/震动已经是热路径（毫秒级）。30 秒内只叫一次，避免频繁拉起。
+         */
+        private fun warmApp(ctx: Context?) {
+            val c = ctx?.applicationContext ?: return
+            val now = SystemClock.uptimeMillis()
+            if (now - lastWarmAt < 30_000L) return
+            lastWarmAt = now
+            runCatching {
+                val i = Intent(ACTION_WARMUP).apply {
+                    setClassName(SELF_PKG, "$SELF_PKG.HookStateReceiver")
+                    addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+                }
+                c.sendBroadcast(i)
+            }
+        }
+
         /** 给 App 发自检心跳：App 设置页据此显示“桌面长按已接上/还没接上” */
         private fun notifyApp(ctx: Context?, hit: Boolean) {
             val c = ctx?.applicationContext ?: return
@@ -1008,17 +1174,19 @@ class DayTallyXposed : IXposedHookLoadPackage {
                                     log("DOWN layer=${v.javaClass.simpleName} raw=${ev.rawX.toInt()},${ev.rawY.toInt()}")
                                 }
 
+                                /* 1.4.2：先做最便宜的两步（父链 + 坐标表），没命中方块就立刻放行，
+                                   不再每次按图标都去遍历所有窗口找文件夹/多任务浮层。 */
+                                val kp = keyAndHost(v)
+                                val hitRect = hitHost(ctx, ev.rawX, ev.rawY)
+                                if (kp == null && hitRect == null) return
+                                if (kp != null && hitRect != null && hitRect.first != kp.first) return
+
                                 if (overlayVisible(root)) {
                                     log("OVERLAY skip raw=${ev.rawX.toInt()},${ev.rawY.toInt()}")
                                     return
                                 }
 
-                                /* 优先沿父链找真正的方块宿主；找不到再用 hostViews 坐标表。
-                                   两条路都拿不到就放行，绝不抢桌面图标/文件夹的点击。 */
-                                val kp = keyAndHost(v)
-                                val hitRect = hitHost(ctx, ev.rawX, ev.rawY)
                                 val key = kp?.first ?: hitRect?.first ?: return
-                                if (kp != null && hitRect != null && hitRect.first != key) return
                                 val host = kp?.second ?: hitRect?.second ?: v
                                 val inside = if (hitRect != null) {
                                     hitRect.first == key
@@ -1027,10 +1195,10 @@ class DayTallyXposed : IXposedHookLoadPackage {
                                 }
                                 if (!inside) return
 
+                                warmApp(ctx)
                                 beginPress(key, host, v, ev, ctx)
                                 param.result = true
                                 squash(host)
-                                log("HIT key=$key layer=${v.javaClass.simpleName} host=${host.javaClass.simpleName}")
                             }
 
                             MotionEvent.ACTION_MOVE -> {
@@ -1094,6 +1262,7 @@ class DayTallyXposed : IXposedHookLoadPackage {
                         val view = param.result as? View ?: return
                         val id = (param.args.getOrNull(1) as? Int) ?: -1
                         if (id >= 0) {
+                            invalidateIdCache(id)
                             hostViews[view] = id
                             log("REG id=$id cls=${view.javaClass.simpleName}")
                         }
@@ -1122,6 +1291,38 @@ class DayTallyXposed : IXposedHookLoadPackage {
             )
             log("updateAppWidget hook installed")
         }.onFailure { log("updateAppWidget hook failed: ${it.message}") }
+
+        /* 1.4.2：桌面一回到前台就把 App 进程叫醒（见 warmApp 注释）。
+           首选 MIUI 的 Launcher.onResume；类名/继承不一致时退回 Activity.onResume 按类名过滤。 */
+        runCatching {
+            val lc = Class.forName("com.miui.home.launcher.Launcher", false, lpparam.classLoader)
+            XposedHelpers.findAndHookMethod(
+                lc, "onResume",
+                object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val act = param.thisObject as? android.app.Activity
+                        runCatching { warmApp(act?.applicationContext) }
+                    }
+                }
+            )
+            log("warm hook: Launcher.onResume")
+        }.onFailure { e ->
+            log("warm hook direct fail: ${e.message}")
+            runCatching {
+                XposedHelpers.findAndHookMethod(
+                    android.app.Activity::class.java, "onResume",
+                    object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            val name = param.thisObject?.javaClass?.name ?: return
+                            if (!name.contains("Launcher")) return
+                            val act = param.thisObject as? android.app.Activity
+                            runCatching { warmApp(act?.applicationContext) }
+                        }
+                    }
+                )
+                log("warm hook: Activity.onResume(filter Launcher)")
+            }.onFailure { log("warm hook fallback fail: ${it.message}") }
+        }
 
         log("long-press hook installed (${LONG_PRESS_MS}ms, float text, haptics)")
     }

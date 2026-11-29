@@ -1,6 +1,8 @@
 package com.beike.daytally.sync
 
 import android.content.Context
+import android.os.Handler
+import android.os.HandlerThread
 import com.beike.daytally.model.Metric
 import org.json.JSONArray
 import org.json.JSONObject
@@ -26,6 +28,55 @@ object SyncStore {
     private const val FILE = "sync_events.json"
 
     private fun prefs(c: Context) = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    /* ---------- 事件队列（1.4.2） ----------
+       旧版每点一下：读整个 sync_events.json → 追加 → 整文件回写，还同步触发一次网络同步。
+       连点时每一下都在主线程做一次文件读写，后面全堵住。
+       现在：队列常驻内存，追加只动内存；150ms 内的多次追加合并成一次写盘，放后台线程。 */
+    private var queue: JSONArray? = null
+    private var dirty = false
+    private var app: Context? = null
+    private val ioThread by lazy { HandlerThread("daytally-events").apply { start() } }
+    private val io by lazy { Handler(ioThread.looper) }
+    private val flushTask = Runnable { flushNow() }
+
+    private fun appOf(c: Context): Context {
+        app?.let { return it }
+        val a = c.applicationContext
+        app = a
+        return a
+    }
+
+    @Synchronized
+    private fun queueOf(c: Context): JSONArray {
+        queue?.let { return it }
+        val q = readQueue(c)
+        queue = q
+        return q
+    }
+
+    private fun scheduleFlush() {
+        io.removeCallbacks(flushTask)
+        io.postDelayed(flushTask, 150L)
+    }
+
+    private fun flushNow() {
+        val c = app ?: return
+        val copy = JSONArray()
+        synchronized(this) {
+            if (!dirty) return
+            val q = queue ?: return
+            for (i in 0 until q.length()) q.optJSONObject(i)?.let { copy.put(it) }
+            dirty = false
+        }
+        writeQueue(c, copy)
+    }
+
+    /** 立刻把事件队列写盘（桌面广播结束时用，避免进程被回收丢事件）。调用方不能在主线程用。 */
+    fun flushBlocking(c: Context) {
+        appOf(c)
+        flushNow()
+    }
 
     data class LastResult(val ok: Boolean?, val error: String?)
 
@@ -91,7 +142,8 @@ object SyncStore {
             .put("delta", if (delta >= 0) 1 else -1)
             .put("occurredAt", System.currentTimeMillis())
         append(c, e)
-        SyncManager.request(c, "counter")
+        /* 1.4.2：这里不再每次触发同步。桌面组件点击路径会在广播结束时请求一次，
+           由 SyncManager 自己的 1.8 秒窗口合并；连点时网络请求不会排队。 */
     }
 
     fun recordSet(c: Context, metric: String, day: String, value: Double) {
@@ -139,7 +191,15 @@ object SyncStore {
         SyncManager.request(c, "reset")
     }
 
-    fun pending(c: Context): JSONArray = readQueue(c)
+    /** 待上传事件：直接从内存队列拷一份（比每次读文件快，也不会漏掉刚点的那一下） */
+    fun pending(c: Context): JSONArray {
+        val out = JSONArray()
+        synchronized(this) {
+            val q = queueOf(c)
+            for (i in 0 until q.length()) q.optJSONObject(i)?.let { out.put(it) }
+        }
+        return out
+    }
 
     /** 生成整库快照：只用于“服务端还是空库”的第一次播种，平时不参与覆盖 */
     fun snapshot(repo: com.beike.daytally.Repo): JSONObject {
@@ -166,13 +226,17 @@ object SyncStore {
     fun ack(c: Context, ids: List<String>) {
         if (ids.isEmpty()) return
         val accept = ids.toHashSet()
-        val old = readQueue(c)
-        val out = JSONArray()
-        for (i in 0 until old.length()) {
-            val e = old.optJSONObject(i) ?: continue
-            if (e.optString("id") !in accept) out.put(e)
+        synchronized(this) {
+            val old = queueOf(c)
+            val out = JSONArray()
+            for (i in 0 until old.length()) {
+                val e = old.optJSONObject(i) ?: continue
+                if (e.optString("id") !in accept) out.put(e)
+            }
+            queue = out
+            dirty = true
         }
-        writeQueue(c, out)
+        io.post(flushTask)
     }
 
     private fun nextSeq(c: Context): Int {
@@ -184,9 +248,10 @@ object SyncStore {
 
     @Synchronized
     private fun append(c: Context, e: JSONObject) {
-        val q = readQueue(c)
-        q.put(e)
-        writeQueue(c, q)
+        appOf(c)
+        queueOf(c).put(e)
+        dirty = true
+        scheduleFlush()
     }
 
     @Synchronized
