@@ -16,7 +16,9 @@
 | --- | --- | --- |
 | ![总览](docs/screenshots/pc-overview-1.4.1.png) | ![今天](docs/screenshots/pc-today-1.4.1.png) | ![趋势](docs/screenshots/pc-trend-1.4.1.png) |
 
-当前开发版本 **1.4.1**（2026-11-26）。手机装包、电脑端 EXE 和完整交付包都在 [Releases · v1.4.1](https://github.com/seashell666/daytally/releases/tag/v1.4.1) 下载；仓库里放源码：手机 `DailyScale/`、电脑 `PC/source/`、服务端 `server/`。
+当前手机版 **1.4.4**（2026-11-29），电脑端仍是 **1.4.1**。手机 APK、电脑 EXE 和完整交付包都在 [Releases · v1.4.4](https://github.com/seashell666/daytally/releases/tag/v1.4.4) 下载；这一版只动手机桌面点按反馈，电脑端没有改，包里仍是 1.4.1 的 EXE。仓库里放源码：手机 `DailyScale/`、电脑 `PC/source/`、服务端 `server/`。
+
+这一版把桌面点按反馈拉回 1.2.4–1.4.1 的手感：加组音效改走预热的 SoundPool，最多 6 路叠加，不再切断上一次的尾音；长按退组恢复 440Hz/90ms 的短音；浮字按原版的起始位置和 760ms 节奏复刻，去掉限流，每点都出字，再叠加轻微错位、旋转和柔光；4×2 大卡切项目/切页立即换数据，数字变化仍按 400ms 合并。
 
 ## 它为什么存在
 
