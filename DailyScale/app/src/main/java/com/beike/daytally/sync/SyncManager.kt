@@ -11,6 +11,7 @@ import com.beike.daytally.BuildConfig
 import com.beike.daytally.Repo
 import com.beike.daytally.bodyfat.BodyFatRecord
 import com.beike.daytally.bodyfat.BodyFatStore
+import com.beike.daytally.muscle.MusclePolicy
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
@@ -154,11 +155,14 @@ object SyncManager {
             val repo = Repo.get(ctx).also { it.ensureToday() }
             val clientId = SyncStore.clientId(ctx)
             val sentIds = ArrayList<String>()
+            val sentById = HashMap<String, JSONObject>()
             val body: JSONObject = synchronized(repo) {
                 val pending = SyncStore.pending(ctx)
                 for (i in 0 until pending.length()) {
-                    pending.optJSONObject(i)?.optString("id")
-                        ?.takeIf { it.isNotBlank() }?.let { sentIds.add(it) }
+                    val e = pending.optJSONObject(i) ?: continue
+                    val id = e.optString("id").takeIf { it.isNotBlank() } ?: continue
+                    sentIds.add(id)
+                    sentById[id] = e
                 }
                 JSONObject()
                     .put("clientId", clientId)
@@ -175,13 +179,26 @@ object SyncManager {
 
             val resp = post(cfg, body)
             val seeded = resp.optBoolean("seeded", false)
-            val acked = if (seeded) {
+            val ackedRaw = if (seeded) {
                 sentIds
             } else {
                 val list = jsonList(resp.optJSONArray("acked"))
                 if (list.isEmpty()) sentIds else list
             }
             val metrics = resp.optJSONObject("metrics")
+            /* 服务端说“收下了”不等于快照里已经有这一天。set 事件只在快照真看到
+               同一天、同一数值后才销账；否则继续留在队列里重发，避免旧快照擦掉当天值。 */
+            val acked = ackedRaw.filter { id ->
+                val e = sentById[id] ?: return@filter true
+                if (e.optString("kind") != "set") return@filter true
+                val key = e.optString("metric")
+                val day = e.optString("day")
+                val value = e.optDouble("value", Double.NaN)
+                val d = metrics?.optJSONObject(key)?.optJSONObject("data")
+                d != null && d.has(day) &&
+                    runCatching { kotlin.math.abs(d.getDouble(day) - value) < 0.05 }
+                        .getOrDefault(false)
+            }
             val bodyFatSupported = resp.has("bodyFatRecords")
             val bodyFatRemote = if (bodyFatSupported) {
                 parseBodyFatRecords(resp.optJSONArray("bodyFatRecords"))
@@ -196,7 +213,13 @@ object SyncManager {
                     return@post
                 }
                 runCatching {
-                    if (metrics != null) repo.applyServerSnapshot(metrics)
+                    if (metrics != null) {
+                        repo.applyServerSnapshot(metrics)
+                        /* 服务端快照可能是这次请求发出前生成的：里面还没有刚测完的当天肌肉值。
+                           此时本地还有未 ack 的 set 事件，不能让它被旧快照擦掉；
+                           只补“服务端完全没有这一天”的缺口，服务端已有值仍以服务端为准。 */
+                        restorePendingMuscleSets(ctx, repo)
+                    }
                     if (bodyFatSupported) {
                         BodyFatStore.applyServer(ctx, bodyFatRemote, bodyFatClearAt)
                     }
@@ -211,6 +234,32 @@ object SyncManager {
         } catch (e: Exception) {
             Log.w(TAG, "sync failed: ${e.message}", e)
             finish(ctx, false, reason, e.message ?: "连接失败", cfg)
+        }
+    }
+
+    /**
+     * 服务端快照缺少某天肌肉值时，用本地尚未 ack 的 set 事件补回来。
+     * 只补“服务端没有这一天”的缺口；服务端已有值时不覆盖，避免把别的新数据压旧。
+     */
+    private fun restorePendingMuscleSets(ctx: Context, repo: Repo) {
+        val pending = SyncStore.pending(ctx)
+        if (pending.length() == 0) return
+        val muscle = runCatching { repo.metric(MusclePolicy.METRIC) }.getOrNull() ?: return
+        var restored = 0
+        for (i in 0 until pending.length()) {
+            val e = pending.optJSONObject(i) ?: continue
+            if (e.optString("kind") != "set") continue
+            if (e.optString("metric") != MusclePolicy.METRIC) continue
+            val day = e.optString("day")
+            if (day.isBlank() || muscle.data.containsKey(day)) continue
+            val value = e.optDouble("value", Double.NaN)
+            if (!MusclePolicy.isValidValue(value)) continue
+            muscle.data[day] = MusclePolicy.round1(value)
+            restored++
+        }
+        if (restored > 0) {
+            Log.i(TAG, "restore $restored pending muscle set(s) missing from snapshot")
+            repo.save()
         }
     }
 

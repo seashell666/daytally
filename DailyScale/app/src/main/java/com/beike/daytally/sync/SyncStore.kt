@@ -72,7 +72,7 @@ object SyncStore {
         writeQueue(c, copy)
     }
 
-    /** 立刻把事件队列写盘（桌面广播结束时用，避免进程被回收丢事件）。调用方不能在主线程用。 */
+    /** 立刻把事件队列写盘（桌面广播结束时用，避免进程被回收丢事件）。set 事件很少，允许主线程同步写一次。 */
     fun flushBlocking(c: Context) {
         appOf(c)
         flushNow()
@@ -157,6 +157,10 @@ object SyncStore {
             .put("value", value)
             .put("occurredAt", System.currentTimeMillis())
         append(c, e)
+        /* 设置值不是连点高频路径，但必须扛得住进程被杀：
+           OKOK 结果广播结束后日刻进程可能马上被回收，150ms 的合并写盘来不及落文件，
+           下一次同步就会把这条当天数据当成“本地多余”擦掉。这里立刻把队列写盘。 */
+        flushBlocking(c)
         SyncManager.request(c, "set")
     }
 

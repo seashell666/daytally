@@ -15,12 +15,15 @@ object OkokRules {
         "com.chipsea.btcontrol.homePage.BluetoothUpScaleActivity"
 
     const val HOME_POP_DIALOG_CLASS = "com.chipsea.code.view.dialog.HomePopDilog"
+    const val HOME_TAB_GROUP = "main_tab"
 
     /**
      * 首页要清掉的块（贝壳 2026-11-26 再次点名）：
      * banner 横幅、饮食横幅、AI 浮标、底部浮层、每日签到入口、热量记录卡、
-     * 卡片上方的喇叭动画条（含右侧滚动文字和书本图标）、优惠购页签、
-     * 卡片管理入口，以及卡片管理以下的整个「发现实惠好物 / 大家都在看」推荐流。
+     * 卡片上方的喇叭动画条（含右侧滚动文字和书本图标）、优惠购页签，
+     * 以及卡片管理以下的整个「发现实惠好物 / 大家都在看」推荐流。
+     * 「卡片管理」按钮本身保留显示（2026-11-30 贝壳要求恢复），不清。
+     * 底栏「发现」也摘掉（2026-11-30 贝壳要求），只留「首页 / 加号 / 我的」。
      */
     private val homeViews = setOf(
         "banner_card",
@@ -30,18 +33,32 @@ object OkokRules {
         "diet_card",
         "text_notify_view",
         "find_rb",
-        "card_manager_iv",
+        "community_rb",
         "find_card_container",
         // 首页信息流最下面那一段：标题行「查看更多 / 大家都在看」+ 推荐卡片流
         "top_blog_title",
         "punch_cards",
     )
 
-    /** 这三个是底部页签，光隐藏会留一个空槽，要从父容器里摘掉再重排 */
-    private val homeRemovedViews = setOf("find_rb")
+    /** 这两个是底部页签，光隐藏会留一个空槽，要从父容器里摘掉再重排 */
+    private val homeRemovedViews = setOf("find_rb", "community_rb")
 
     fun shouldRemoveView(resourceName: String, activityClassName: String): Boolean =
         activityClassName == HOME_ACTIVITY && resourceName in homeRemovedViews
+
+    /**
+     * 底栏正中间那个没有 id、enabled=false 的 RadioButton 是给加号占位的空槽。
+     * 摘掉「发现 / 优惠购」后它会把首页和我的挤在两边，必须一起收掉，
+     * 让剩下两个页签按 1:1 平分整条底栏，加号浮层本身不受影响。
+     */
+    fun shouldHideHomeTabSpacer(
+        activityClassName: String,
+        isRadioButton: Boolean,
+        hasId: Boolean,
+        enabled: Boolean,
+        parentResourceName: String,
+    ): Boolean = activityClassName == HOME_ACTIVITY &&
+        isRadioButton && !hasId && !enabled && parentResourceName == HOME_TAB_GROUP
 
     fun supportsVersion(versionCode: Long): Boolean = versionCode == SUPPORTED_VERSION_CODE
 

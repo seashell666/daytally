@@ -8,8 +8,11 @@ import android.content.ContextWrapper
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.widget.LinearLayout
+import android.widget.RadioButton
 import android.widget.TextView
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
@@ -127,6 +130,14 @@ class OkokXposed : IXposedHookLoadPackage {
                             view.visibility = View.GONE
                             collapseIfNeeded(view)
                         }
+                        val activity = findActivity(view.context)
+                        if (view is ViewGroup &&
+                            activity?.javaClass?.name == OkokRules.HOME_ACTIVITY &&
+                            resourceNameOf(view) == OkokRules.HOME_TAB_GROUP
+                        ) {
+                            view.post { normalizeHomeTabGroup(view, "attach") }
+                            view.postDelayed({ normalizeHomeTabGroup(view, "attach+300ms") }, 300)
+                        }
                     }
                 }
             )
@@ -212,11 +223,44 @@ class OkokXposed : IXposedHookLoadPackage {
             val resourceName = resourceNameOf(view) ?: return@runCatching
             if (!OkokRules.shouldRemoveView(resourceName, activity.javaClass.name)) return@runCatching
             view.post {
+                val parent = view.parent as? ViewGroup ?: return@post
                 runCatching {
-                    val parent = view.parent as? ViewGroup ?: return@runCatching
                     parent.removeView(view)
                     log("collapsed $resourceName")
                 }
+            }
+        }
+    }
+
+    /**
+     * 只留「首页 / 我的」两个页签，各占底栏一半；其余子控件（发现、优惠购、
+     * 无 id 的加号占位）从 RadioGroup 里摘掉。加号本身是这个 RadioGroup
+     * 外面的浮层，不会被误伤。
+     */
+    private fun normalizeHomeTabGroup(group: ViewGroup, reason: String) {
+        runCatching {
+            val keep = setOf("dynamic_rb", "me_rb")
+            val children = (0 until group.childCount).map { group.getChildAt(it) }
+            var changed = false
+            children.forEach { child ->
+                val name = if (child.id != View.NO_ID) resourceNameOf(child) else null
+                if (name != null && name in keep) {
+                    val lp = child.layoutParams as? LinearLayout.LayoutParams
+                    if (lp != null && (lp.width != 0 || lp.weight != 1f)) {
+                        lp.width = 0
+                        lp.weight = 1f
+                        child.layoutParams = lp
+                        changed = true
+                    }
+                    (child as? RadioButton)?.gravity = Gravity.CENTER_HORIZONTAL
+                } else {
+                    group.removeView(child)
+                    changed = true
+                }
+            }
+            if (changed) {
+                group.requestLayout()
+                log("normalized home tab group ($reason): ${group.childCount} tabs")
             }
         }
     }
@@ -227,6 +271,20 @@ class OkokXposed : IXposedHookLoadPackage {
             activity.javaClass.name == OkokRules.HOME_ACTIVITY &&
             OkokRules.shouldHideText(view.text?.toString() ?: "")
         ) return@runCatching true
+        if (view is RadioButton && view.id == View.NO_ID) {
+            val parentName = (view.parent as? View)?.let { resourceNameOf(it) } ?: ""
+            if (OkokRules.shouldHideHomeTabSpacer(
+                    activityClassName = activity.javaClass.name,
+                    isRadioButton = true,
+                    hasId = false,
+                    enabled = view.isEnabled,
+                    parentResourceName = parentName,
+                )
+            ) {
+                log("collapsed home tab spacer")
+                return@runCatching true
+            }
+        }
         if (view.id == View.NO_ID) return@runCatching false
         val resourceName = resourceNameOf(view) ?: return@runCatching false
         OkokRules.shouldHideResource(resourceName, activity.javaClass.name)
