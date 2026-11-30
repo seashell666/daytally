@@ -1,5 +1,17 @@
 # 更新日志
 
+## v1.4.5 — 2026-11-30
+
+**肌肉重量卡只认当天，刚测完的值不再被旧同步快照擦掉；OKOK 首页恢复「卡片管理」，底栏只留「首页 / ＋ / 我的」，首页和我的各占一半。PC 仍 1.4.1、服务端仍 1.4.0。**
+
+- **肌肉重量卡只显示当天**：`HeightWidget.buildCard()` 只读取 `repo.rawVal(muscle, repo.todayIdx)`。当天没有记录就显示 `--.-` 和「今天还没记录」，不再拿 11/29 或更早的值顶到卡面；当天有值才显示当天值，保留 1 位小数
+- **整张卡都能进称重**：卡片根视图 `wh_root` 和「去记录」按钮 `wh_btn` 共用同一个指向 `BodyFatEntryActivity` 的 PendingIntent（requestCode 3101），点卡片任意位置都进 OKOK 称重入口，不再跳 App 的趋势页
+- **修「刚测完的当天值被旧快照擦掉」**：`SyncStore.recordSet()` 追加 set 事件后立刻 `flushBlocking()` 落盘，避免 OKOK 结果广播结束后进程被回收、150ms 合并写盘来不及落文件；`SyncManager.doSync()` 记录 `sentById`，服务端返回的 set 事件只有在快照里同一天、同一数值（差值 < 0.05）时才 ack，否则继续留在队列重发；应用服务端快照后调用 `restorePendingMuscleSets()`，只在服务端完全缺少该天时，把本地未 ack 的当天肌肉值补回来
+- **OKOK「卡片管理」恢复**：`OkokRules.homeViews` 不再包含 `card_manager_iv`，首页按钮恢复显示；「卡片管理」以下的「查看更多 / 大家都在看」推荐流和其他已点名清理项保持原样
+- **OKOK 底栏再精简**：`homeRemovedViews` 增加 `community_rb`，摘掉「发现」页签；`OkokXposed.normalizeHomeTabGroup()` 在 `main_tab` attach 后只保留 `dynamic_rb`（首页）和 `me_rb`（我的），其余子控件（包括无 id、`enabled=false` 的加号占位 RadioButton）全部从 RadioGroup 移除；保留的两个设 `layout_width=0`、`layout_weight=1`、`gravity=CENTER_HORIZONTAL`，按 1:1 平分整条底栏。加号浮层 `upScaleText_rb` 在 RadioGroup 外，不受影响
+- **实测**：`testReleaseUnitTest` 26 个测试、0 failures、0 errors；新增 `OkokHomeRulesTest` 3 个测试验证卡片管理保留、发现/优惠购移除、加号占位识别；`assembleRelease` 成功。真机 11/30 肌肉值 50.2 在重启和再次同步后仍保持；点卡片中间进入 OKOK `BluetoothUpScaleActivity` 的「请光脚站上秤」；点「卡片管理」进入 `MainPageManagerActivity`；底栏 `main_tab` 只剩 `dynamic_rb [0,2978][720,3063]` 和 `me_rb [720,2978][1440,3063]`，点最左空白 x=50、最右空白 x=1380、首页图标 x=360、我的图标 x=1080 都能进入对应页面
+- **版本**：Android `versionCode 25` / `versionName "1.4.5"`；PC 1.4.1、服务端 1.4.0 不变
+
 ## v1.4.4 — 2026-11-29
 
 **1.4.2–1.4.4 是同一轮桌面反馈返工，最终以 1.4.4 收口：音效不能再哑、浮字不能靠限流吞、切项目不能等 400ms。这一版只动 Android 桌面反馈，PC 仍 1.4.1、服务端仍 1.4.0。**
