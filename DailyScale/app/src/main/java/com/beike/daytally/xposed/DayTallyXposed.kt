@@ -1072,6 +1072,7 @@ class DayTallyXposed : IXposedHookLoadPackage {
                             if (intent.action == ACTION_HOOK_SWITCH) {
                                 hookEnabled = intent.getBooleanExtra("enabled", true)
                                 log("hook enabled = $hookEnabled")
+                                if (hookEnabled) notifyApp(c, hit = false)
                                 return
                             }
                             if (intent.action != ACTION_PER_SYNC) return
@@ -1090,8 +1091,9 @@ class DayTallyXposed : IXposedHookLoadPackage {
                         ctx.registerReceiver(r, f)
                     }
                     receiverRegistered = true
-                    /* 第一次摸到方块就说明钩子已经活在桌面进程里了，顺手告诉 App 一声 */
-                    notifyApp(ctx, hit = false)
+                    /* 第一次摸到方块就说明钩子已经活在桌面进程里了，顺手告诉 App 一声；
+                       开关关掉时不能发，否则设置页会把“已关闭”误显示成“已接上”。 */
+                    if (hookEnabled) notifyApp(ctx, hit = false)
                 }
             }
         }
@@ -1111,6 +1113,12 @@ class DayTallyXposed : IXposedHookLoadPackage {
             runCatching {
                 val i = Intent(ACTION_WARMUP).apply {
                     setClassName(SELF_PKG, "$SELF_PKG.HookStateReceiver")
+                    /* WARMUP 同时承担“桌面还活着”的续心跳；App 端按 1 小时节流落账。
+                       enabled 明确带开关状态，关掉长按接管时不能把状态刷成“已接上”。 */
+                    putExtra("token", HOOK_TOKEN)
+                    putExtra("pkg", c.packageName)
+                    putExtra("enabled", hookEnabled)
+                    putExtra("heartbeat", true)
                     addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
                 }
                 c.sendBroadcast(i)

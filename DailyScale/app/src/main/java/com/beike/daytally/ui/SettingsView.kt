@@ -16,6 +16,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.beike.daytally.BuildConfig
 import com.beike.daytally.HookState
 import com.beike.daytally.R
 import com.beike.daytally.Sound
@@ -231,7 +232,7 @@ class SettingsView(
     }
 
     private fun buildVersion(): View = TextView(context).apply {
-        text = "日刻 1.2.12 · 预览版"
+        text = "日刻 ${BuildConfig.VERSION_NAME} · 预览版"
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f * Ui.S)
         setTextColor(C.INK3)
         setPadding(dp(2f), dp(8f), 0, 0)

@@ -8,10 +8,16 @@ import android.content.Intent
 class HookStateReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         intent ?: return
-        /* 桌面回到前台时，钩子会发一条 WARMUP 把进程叫醒。这里顺手把 SoundPool 预加载好，
-           用户第一下点击就能走低延迟路径，不会先落到 188ms 深缓冲轨。 */
+        /* 桌面回到前台/摸方块时，钩子会发一条 WARMUP 把进程叫醒；这里除了预加载
+           SoundPool，还顺手续一次带节流的心跳（只有开关开着、token 对得上才记）。 */
         if (intent.action == "com.beike.daytally.WARMUP") {
             runCatching { Sound.get(context) }
+            if (intent.getStringExtra("token") == HookState.TOKEN &&
+                intent.getBooleanExtra("heartbeat", false) &&
+                intent.getBooleanExtra("enabled", false)
+            ) {
+                HookState.touch(context.applicationContext, intent.getStringExtra("pkg"))
+            }
             return
         }
         if (intent.action != HookState.ACTION_ALIVE) return

@@ -23,6 +23,8 @@ object HookState {
 
     /** 超过这个时长没再收到心跳，就提示用户复测一次，避免模块被关掉后还显示“已接上” */
     private const val FRESH_MS = 12L * 60L * 60L * 1000L
+    /** 桌面回到前台/摸方块时续心跳的最小间隔；避免每 30 秒都写一次 SharedPreferences */
+    private const val TOUCH_MIN_GAP_MS = 60L * 60L * 1000L
 
     data class Info(
         val bootAt: Long,
@@ -46,6 +48,28 @@ object HookState {
             .putBoolean(K_HIT, hit)
             .putInt(K_COUNT, count)
             .apply()
+    }
+
+    /**
+     * 桌面进程还活着时续一次心跳。
+     *
+     * 和 [record] 的区别：这里带 1 小时节流，只用于桌面回到前台/普通摸方块；
+     * 长按命中仍然走 [record] 立即记账，不能被节流吞掉。用墙钟判断间隔，
+     * 避免重启后 elapsedRealtime 归零把“刚重启”误判成“还新鲜”。
+     */
+    fun touch(c: Context, pkg: String?) {
+        val p = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val lastBoot = p.getLong(K_BOOT, 0L)
+        val lastWall = p.getLong(K_WALL, 0L)
+        val nowBoot = SystemClock.elapsedRealtime()
+        val nowWall = System.currentTimeMillis()
+        val afterReboot = lastBoot > nowBoot
+        if (!afterReboot && lastWall > 0L && nowWall >= lastWall &&
+            nowWall - lastWall < TOUCH_MIN_GAP_MS
+        ) {
+            return
+        }
+        record(c, pkg, false)
     }
 
     fun read(c: Context): Info {

@@ -62,6 +62,8 @@ class SyncPushService : Service() {
     private var worker: Thread? = null
     @Volatile private var stopped = false
     @Volatile private var connection: HttpURLConnection? = null
+    /** 当前 SSE 是否真的已经连上；重复 start 时通知不能退回“正在连接…” */
+    @Volatile private var connected = false
 
     override fun onCreate() {
         super.onCreate()
@@ -73,7 +75,9 @@ class SyncPushService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        startForegroundCompat(buildNotification("正在连接…"))
+        startForegroundCompat(
+            buildNotification(if (worker?.isAlive == true && connected) "实时同步已连接" else "正在连接…")
+        )
         if (worker?.isAlive != true) {
             stopped = false
             worker = Thread({ loop() }, "daytally-push").also { it.start() }
@@ -83,6 +87,7 @@ class SyncPushService : Service() {
 
     override fun onDestroy() {
         stopped = true
+        connected = false
         connection?.disconnect()
         connection = null
         worker?.interrupt()
@@ -95,6 +100,7 @@ class SyncPushService : Service() {
     private fun loop() {
         var backoff = RECONNECT_MIN_MS
         while (!stopped) {
+            connected = false
             val cfg = SyncConfig.endpoint(this)
             if (cfg == null || !cfg.enabled) break
             var conn: HttpURLConnection? = null
@@ -111,6 +117,7 @@ class SyncPushService : Service() {
                 connection = conn
                 val code = conn.responseCode
                 if (code != 200) throw IOException("HTTP $code")
+                connected = true
                 updateNotification("实时同步已连接")
                 backoff = RECONNECT_MIN_MS
 
@@ -126,6 +133,7 @@ class SyncPushService : Service() {
             } catch (e: Exception) {
                 if (!stopped) Log.i(TAG, "stream closed: ${e.message}")
             } finally {
+                connected = false
                 connection = null
                 conn?.disconnect()
             }

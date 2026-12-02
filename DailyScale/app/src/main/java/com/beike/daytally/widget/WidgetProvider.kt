@@ -20,6 +20,7 @@ import com.beike.daytally.MainActivity
 import com.beike.daytally.R
 import com.beike.daytally.Repo
 import com.beike.daytally.Sound
+import com.beike.daytally.sync.SyncPushService
 import com.beike.daytally.util.C
 import com.beike.daytally.util.Ui
 import java.util.concurrent.atomic.AtomicBoolean
@@ -150,6 +151,11 @@ open class WidgetProvider(private val key: String) : AppWidgetProvider() {
 
         val pending = goAsync()
         val repo = Repo.get(context).also { it.ensureToday() }
+        /* 用户刚点了方块，是一次明确的用户操作：顺手把被系统清掉的实时同步服务
+           拉回来。服务已经在跑时 start() 只会重复走一次 onStartCommand，不会开
+           第二条 SSE；系统若因后台限制拒绝，start() 内部会静默记日志，不影响
+           这次加组和一次性同步。 */
+        runCatching { SyncPushService.start(context.applicationContext) }
         val m = runCatching { repo.metric(k) }.getOrNull()
 
         /* 1.4.4：先切项目，再改数据。
