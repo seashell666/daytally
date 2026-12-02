@@ -1,5 +1,17 @@
 # 更新日志
 
+## v1.4.6 — 2026-12-02
+
+**系统清理后台后，点一下桌面方块就能把实时同步拉回来；桌面钩子不再因为 12 小时没长按误报「该复测了」；设置页显示真实版本。PC 仍 1.4.1、服务端仍 1.4.0。**
+
+- **点方块顺手拉实时同步**：`WidgetProvider.handleTap()` 在加/减组和一次性同步前调用 `SyncPushService.start(context.applicationContext)`。服务已经在跑时只重复一次 `onStartCommand`，不会开第二条 SSE；系统因后台限制拒绝启动时只记日志，不影响加组。四个 1×1 方块共用同一个 `WidgetProvider` 基类，改动覆盖俯+支撑、蹲马步、引体向上、跳/筋
+- **通知不回退「正在连接…」**：`SyncPushService` 新增 `@Volatile connected`，连接成功置 true、断开/销毁置 false；`onStartCommand()` 只在 `worker?.isAlive == true && connected` 时保持「实时同步已连接」，重复 start 不再把已连上的通知打回「正在连接…」
+- **桌面钩子心跳续期**：`DayTallyXposed` 的 WARMUP 广播增加 `token`、`pkg`、`enabled`、`heartbeat`；`HookStateReceiver` 只有 token 对、`heartbeat=true`、`enabled=true` 才调用 `HookState.touch()`。`HookState.touch()` 用墙钟按 1 小时节流，避免每 30 秒写一次 SharedPreferences；长按命中仍走 `record()` 立即记账，开关关闭时不续心跳
+- **设置页真实版本**：`SettingsView.buildVersion()` 从写死「日刻 1.2.12 · 预览版」改为 `BuildConfig.VERSION_NAME`，1.4.6 下显示「日刻 1.4.6 · 预览版」；「预览版」后缀按只改点名处保留
+- **实测**：`testReleaseUnitTest` 6 个 suite、26 个测试、0 failures、0 errors；`assembleRelease` 成功。真机小米 11 / Android 13 安装 `versionCode 26` / `versionName 1.4.6`；`am force-stop` 后点「俯+支撑」文字，日志 `DTPERF add key=push`，`SyncPushService` 为 `isForeground=true`，通知「实时同步已连接」；四个格子都点过并长按减回，数据回到 1/1/1/0；重复 start 通知仍显示「实时同步已连接」；把心跳改回 12/01 后横划方块，`hook_count 81→82`、设置页从「该复测了」变「已接上」，数据未变
+- **边界**：MIUI 一键清理仍可能强停日刻，1.4.6 只是把恢复动作缩短为「点一下方块」，不能保证永不发生；Android 12+ 后台启动前台服务可能被系统拒绝，本机实测放行，其他机型不保证；服务器、同步协议、数据库、未点名页面/文案均未改
+- **版本**：Android `versionCode 26` / `versionName "1.4.6"`；PC 1.4.1、服务端 1.4.0 不变
+
 ## v1.4.5 — 2026-11-30
 
 **肌肉重量卡只认当天，刚测完的值不再被旧同步快照擦掉；OKOK 首页恢复「卡片管理」，底栏只留「首页 / ＋ / 我的」，首页和我的各占一半。PC 仍 1.4.1、服务端仍 1.4.0。**
