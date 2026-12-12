@@ -20,7 +20,9 @@ import com.beike.daytally.BuildConfig
 import com.beike.daytally.HookState
 import com.beike.daytally.R
 import com.beike.daytally.Sound
+import com.beike.daytally.sync.RootKeepAlive
 import com.beike.daytally.sync.SyncConfig
+import com.beike.daytally.sync.SyncJob
 import com.beike.daytally.sync.SyncManager
 import com.beike.daytally.sync.SyncPushService
 import com.beike.daytally.sync.SyncStore
@@ -329,6 +331,10 @@ class SettingsView(
                 render()
                 SyncPushService.restart(context)
                 SyncManager.request(context, "config")
+                /* 新手机第一次填完地址/Token 后，App 必须当场把 root 守护和兜底任务装好，
+                   不能等下一次启动或 15 分钟 JobScheduler。 */
+                RootKeepAlive.ensure(context)
+                SyncJob.schedule(context)
             }
         }
         shell.addView(save)

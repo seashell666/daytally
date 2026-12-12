@@ -72,6 +72,12 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
+        <!-- 非 root / 普通回收场景的 15 分钟兜底 -->
+        <service
+            android:name=".sync.SyncJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
         <receiver
             android:name=".sync.BootReceiver"
             android:exported="true">

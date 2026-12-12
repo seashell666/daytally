@@ -39,6 +39,8 @@ import com.beike.daytally.sync.SyncManager
 import com.beike.daytally.sync.SyncNetwork
 import com.beike.daytally.sync.SyncConfig
 import com.beike.daytally.sync.SyncPushService
+import com.beike.daytally.sync.RootKeepAlive
+import com.beike.daytally.sync.SyncJob
 import com.beike.daytally.util.C
 import com.beike.daytally.util.Ui
 
@@ -124,6 +126,8 @@ class MainActivity : AppCompatActivity() {
         /* 局域网同步：视图都建好后再装回调/注册，避免首次网络回调早于页面初始化 */
         SyncNetwork.install(this)
         SyncPushService.start(this)
+        RootKeepAlive.ensure(this)
+        SyncJob.schedule(this)
         maybeAskNotificationPermission()
         syncReceiver = object : BroadcastReceiver() {
             override fun onReceive(c: android.content.Context?, i: android.content.Intent?) {
@@ -170,6 +174,8 @@ class MainActivity : AppCompatActivity() {
         /* 首次打开；从后台回来也补一次。只在 Wi-Fi 下走，避免拿流量去连家里局域网。 */
         SyncManager.request(this, "app_open")
         SyncPushService.start(this)
+        RootKeepAlive.ensure(this)
+        SyncJob.schedule(this)
     }
 
     /** Android 13 起，实时同步的前台服务通知需要这个运行时权限；仅在已配同步时问一次。 */
