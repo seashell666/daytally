@@ -1,5 +1,20 @@
 # 更新日志
 
+## v1.4.7 — 2026-12-12
+
+**桌面组件不再必须点开 App 才刷新：root 守护收进 APK，首次打开授权 root 后自动安装 5 秒守护和开机 Magisk 模块；同时补 SSE 心跳、亮屏/解锁、网络恢复重连和 JobScheduler 兜底。新手机只装一个 APK，不依赖外挂 Watchdog 或手动装模块。PC 仍 1.4.1、服务端仍 1.4.0。**
+
+- **内置 root 守护**：新增 `RootKeepAlive.kt`，首次打开且 `SyncConfig.enabled` 后用 `su` 把 assets 里的 `daytally_watch.sh` 放到 `/data/local/tmp`，把 `daytally_watch.zip` 交给 `magisk --install-module`；每个模块版本只装一次。守护脚本每 5 秒检查日刻进程，进程被 MIUI 强停后用 root 权限 `am start-foreground-service` 拉起 `SyncPushService`
+- **模块版本与 APK 解耦**：`ds_root.module_version` 不再存 APK 的 `VERSION_CODE`，改存模块自身的 `versionCode`（当前 3）。旧逻辑按 APK 27 判重，导致已装 1.4.7 的设备一直跑早期的 1.1 模块（脚本里是 60 秒轮询）；新逻辑发现模块版本不一致就重装，并 kill 旧守护、立即切到 assets 里的 5 秒脚本，不必等重启
+- **SSE 自己重连**：`SyncPushService.HEARTBEAT_TIMEOUT_MS` 从 0 改为 90 秒；新增 `ACTION_RECONNECT`；连接成功后补一次全量同步。服务端每 25 秒 ping，90 秒收不到就主动断开重连，不再等下一次打开 App
+- **亮屏/解锁**：动态注册 `ACTION_SCREEN_ON` / `USER_PRESENT`，亮屏或解锁时先 `reconnect` 再 `SyncManager.request`
+- **网络恢复**：`SyncNetwork` 在 Wi‑Fi 恢复/能力变化时先 `SyncPushService.reconnect` 再请求同步，1.5 秒去抖，避免网络切换瞬间连发
+- **JobScheduler 兜底**：新增 `SyncJob.kt` / `SyncJobService`，15 分钟周期任务（`JOB_ID 4711`），在服务被杀且守护不可用时至少把服务拉回来并补一次同步
+- **开机/升级/设置页**：`BootReceiver` 开机和覆盖安装时同时拉起服务、root 守护、JobScheduler、组件刷新；`MainActivity` 首次和回前台调用 `RootKeepAlive.ensure` + `SyncJob.schedule`；`SettingsView` 保存同步配置成功后也补这两步，解决“新手机首次打开还没填地址，之后填完要等重启才装守护”的空档
+- **实测**：`testReleaseUnitTest` 6 个 suite、26 个测试、0 failures、0 errors；`assembleRelease` 成功；最终 APK 4,377,428 B，`versionCode 28` / `versionName 1.4.7`。真机小米 11 / Android 13 / `f2cf833f`：force-stop 后守护约 7 秒拉回，服务端 +1 组件 1→2、-1 回 1；息屏 10 秒再亮屏、Wi‑Fi 关 8 秒再开、重启、以及“清空数据 + 删模块 + 只装一个 APK 首次配置”后，均能在不打开 App 的情况下把组件从 1 推到 2
+- **边界**：5 秒是轮询间隔，进程被杀到被拉回有约 5–7 秒空窗；没有 root / 拒绝授权时仍只能靠亮屏、解锁、网络恢复和回前台重连，MIUI 强停后无法自动拉起。常驻前台服务和守护会多一点点待机耗电，不宣称零耗电
+- **版本**：Android `versionCode 28` / `versionName "1.4.7"`；模块 `daytally_watch` 1.2 / versionCode 3；PC 1.4.1、服务端 1.4.0 不变
+
 ## v1.4.6 — 2026-12-02
 
 **系统清理后台后，点一下桌面方块就能把实时同步拉回来；桌面钩子不再因为 12 小时没长按误报「该复测了」；设置页显示真实版本。PC 仍 1.4.1、服务端仍 1.4.0。**
