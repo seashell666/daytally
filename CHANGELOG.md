@@ -12,7 +12,8 @@
 - **模块版本号单一来源**：删除 Kotlin 里的 `MODULE_VERSION_CODE` 常量，改读 APK 内置 zip 的 `module.prop`；内置模块升到 `daytally_watch` 1.3 / `versionCode 4`
 - **守护脚本 v2**：增加 `/data/local/tmp/daytally_watch.lock` 原子目录锁，避免 App 与开机 `service.sh` 各起一个守护；锁内 PID 同时校验 `/proc/<pid>/cmdline`，避免 PID 复用死锁；停旧守护兼容没有锁文件的 1.4.7 v1；模块安装日志落 `/data/local/tmp/daytally_watch_install.log` 并取真实退出码
 - **验证**：`sh -n` 检查三份脚本通过；`daytally_watch.zip` 解包核对 module.prop 为 1.3 / 4、全 LF、脚本含锁逻辑；`testReleaseUnitTest` 6 个 suite、26 个测试、0 failures、0 errors；`assembleRelease` 成功；APK 4,379,920 B，`versionCode 29` / `versionName 1.4.8`，v2 签名通过，assets 已确认包含新 helper、watchdog 脚本和 zip
-- **未验证/边界**：本轮手机 `f2cf833f` 未连上 ADB（只列出不属于本项目的 `32ae2fcf`，未操作），1.4.8 真机验收未执行；全新手机首次授权仍需在 Magisk 点一次授权，之后模块版本不变不再询问；双真机互测、长稳耗电、其他机型、5–7 秒空窗、无 root 强停无法自愈仍属未解决/未验证项，详见 `docs/1.4.8-交付与验收报告.md`
+- **真机验证（小米 11 / Android 13 / `f2cf833f`）**：安装包 SHA-256 与本地一致；升级后 18:21 首次打开仅一条 `DayTallyRoot: 正在安装…` 与一次 `root ensure exit=0 marks={DT_ROOT=1, DT_SCRIPT=1, DT_MODULE_BEFORE=3, DT_INSTALL_RC=0, DT_ALIVE=1, DT_DONE=1}`，`ds_root` 变为版本 4 / 守护运行中，模块升到 1.3 / 4；重新拉起 App 与 force-stop 后回前台均无新的 `DayTallyRoot` 日志；force-stop 后约 8 秒守护拉回进程、`SyncPushService` 为前台，期间无 root 请求日志；设置页实测显示“后台守护：守护运行中”，截图 `C:\windows软件编译\dt148_settings.png`；`adb reboot` 后不打开 App，模块 1.3 已合并到 `/data/adb/modules/daytally_watch`，`service.sh` 启动 v2 守护并拉起前台服务，重启后及重启后打开 App 均无 `DayTallyRoot` 日志，设置页仍显示守护运行中，截图 `C:\windows软件编译\dt148_postboot_open.png`
+- **未验证/边界**：第二台小米 11 `32ae2fcf` 只短暂出现在 ADB（装的是 1.4.7），随后掉线为仅 USB Composite、无 ADB Interface，未升级 1.4.8，双真机互测未做；全新手机首次授权仍需在 Magisk 点一次授权，之后模块版本不变不再询问；长稳耗电、其他机型、5–7 秒空窗、无 root 强停无法自愈仍属未解决/未验证项，详见 `docs/1.4.8-交付与验收报告.md`
 - **版本**：Android `versionCode 29` / `versionName "1.4.8"`；模块 `daytally_watch` 1.3 / versionCode 4；PC 1.4.1、服务端 1.4.0 不变
 
 ## v1.4.7 — 2026-12-12
