@@ -1,5 +1,20 @@
 # 更新日志
 
+## v1.4.8 — 2026-12-20
+
+**后台不再反复弹出“日刻正在获取超级用户权限”：root 请求合并成一次，只在前台且模块版本变化时请求；后台 Job、开机广播、回前台不再碰 `su`。同时补上真正生效的 `su` 超时、首开未配同步也安装守护、设置页守护状态显示，模块版本号改为只读 zip 内 `module.prop`。PC 仍 1.4.1、服务端仍 1.4.0。**
+
+- **root 请求收成一次**：新增 `assets/daytally_root_ensure.sh`，把 root 检查、复制守护脚本、安装 Magisk 模块、停旧守护、启动新守护合并进一次 `su -c sh <helper>`，输出 `DT_*` 标记给 `RootKeepAlive.kt` 解析。旧实现每次 `ensure` 要发 3～10 次独立 `su`，每次都可能触发 Magisk 提示
+- **只在前台、只在模块版本变化时请求**：`ensure()` 先从内置 `daytally_watch.zip` 的 `module.prop` 读 `versionCode`，与 `ds_root.module_version` 相同直接返回，不启动线程、不调用 `su`；只保留 `MainActivity.onCreate` 和设置页保存同步配置两处入口，删除 `MainActivity.onStart`、`SyncJobService`、`BootReceiver` 中的调用。开机自启由 Magisk 模块 `service.sh` 负责，JobScheduler 不再后台请求 root
+- **`runSu` 超时真正生效**：旧实现先 `readText()` 再 `waitFor(timeout)`，授权卡住时超时走不到；现在独立 daemon 读线程持续消费 stdout/stderr，主线程 `waitFor` 到点强杀并关闭输入流
+- **首次打开未配同步也装守护**：去掉 `ensure()` 开头的 `SyncConfig.enabled` 判断；守护脚本 v2 自己读 `ds_sync.xml`，没有 `base_url` 时每 15 秒检查、不拉起服务，配置保存后最多 15 秒回到正常 5 秒检查；App 数据目录不存在时 sleep 30
+- **设置页显示守护状态**：同步服务卡增加“后台守护：<状态>”行，支持正在安装/守护运行中/未授权 root/脚本写入失败/模块安装失败/守护启动失败/模块资源缺失，按状态着色；监听 `ds_root` 变化自动刷新，`onDetachedFromWindow` 注销
+- **模块版本号单一来源**：删除 Kotlin 里的 `MODULE_VERSION_CODE` 常量，改读 APK 内置 zip 的 `module.prop`；内置模块升到 `daytally_watch` 1.3 / `versionCode 4`
+- **守护脚本 v2**：增加 `/data/local/tmp/daytally_watch.lock` 原子目录锁，避免 App 与开机 `service.sh` 各起一个守护；锁内 PID 同时校验 `/proc/<pid>/cmdline`，避免 PID 复用死锁；停旧守护兼容没有锁文件的 1.4.7 v1；模块安装日志落 `/data/local/tmp/daytally_watch_install.log` 并取真实退出码
+- **验证**：`sh -n` 检查三份脚本通过；`daytally_watch.zip` 解包核对 module.prop 为 1.3 / 4、全 LF、脚本含锁逻辑；`testReleaseUnitTest` 6 个 suite、26 个测试、0 failures、0 errors；`assembleRelease` 成功；APK 4,379,920 B，`versionCode 29` / `versionName 1.4.8`，v2 签名通过，assets 已确认包含新 helper、watchdog 脚本和 zip
+- **未验证/边界**：本轮手机 `f2cf833f` 未连上 ADB（只列出不属于本项目的 `32ae2fcf`，未操作），1.4.8 真机验收未执行；全新手机首次授权仍需在 Magisk 点一次授权，之后模块版本不变不再询问；双真机互测、长稳耗电、其他机型、5–7 秒空窗、无 root 强停无法自愈仍属未解决/未验证项，详见 `docs/1.4.8-交付与验收报告.md`
+- **版本**：Android `versionCode 29` / `versionName "1.4.8"`；模块 `daytally_watch` 1.3 / versionCode 4；PC 1.4.1、服务端 1.4.0 不变
+
 ## v1.4.7 — 2026-12-12
 
 **桌面组件不再必须点开 App 才刷新：root 守护收进 APK，首次打开授权 root 后自动安装 5 秒守护和开机 Magisk 模块；同时补 SSE 心跳、亮屏/解锁、网络恢复重连和 JobScheduler 兜底。新手机只装一个 APK，不依赖外挂 Watchdog 或手动装模块。PC 仍 1.4.1、服务端仍 1.4.0。**
