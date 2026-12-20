@@ -434,6 +434,7 @@ cd C:\windows软件编译\daytally-dashboard
 ├── PC/                                Windows 数据中台（源码在 C:\windows软件编译\daytally-dashboard）
 │   ├── 日刻数据中台-1.4.1.exe          双击即用，WebView2 套壳
 │   └── 日刻数据中台-1.4.0.exe          上一版，留作回退
+├── tools/                             整夜拔线待机功耗测试固定脚本（overnight-battery.ps1）
 ├── docs/                              交付与验收报告、真机测试步骤、各阶段变更清单
 ├── 每日刻度APP原型版本1.html           设计基准（当前 v12，与 1.2.12 真机对齐）
 ├── 每日刻度APP原型版本1修改备份/       v1～v12 迭代留档
