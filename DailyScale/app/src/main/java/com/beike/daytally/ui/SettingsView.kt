@@ -1,6 +1,7 @@
 package com.beike.daytally.ui
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.PorterDuff
 import android.graphics.Typeface
@@ -45,6 +46,13 @@ class SettingsView(
 
     private val content: LinearLayout
 
+    /** root 安装/启动在后台线程完成，状态变化后刷新设置页里的「后台守护」一行 */
+    private val rootPrefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == null || key == "last_status" || key == "module_version") {
+            post { if (isAttachedToWindow) render() }
+        }
+    }
+
     init {
         content = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -55,6 +63,18 @@ class SettingsView(
         }
         addView(content)
         render()
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        context.getSharedPreferences(RootKeepAlive.PREFS_NAME, Context.MODE_PRIVATE)
+            .registerOnSharedPreferenceChangeListener(rootPrefListener)
+    }
+
+    override fun onDetachedFromWindow() {
+        context.getSharedPreferences(RootKeepAlive.PREFS_NAME, Context.MODE_PRIVATE)
+            .unregisterOnSharedPreferenceChangeListener(rootPrefListener)
+        super.onDetachedFromWindow()
     }
 
     private fun dp(v: Float) = Ui.dp(context, v)
@@ -217,6 +237,19 @@ class SettingsView(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f * Ui.S)
             setTextColor(C.INK3)
             setPadding(0, dp(4f), 0, 0)
+        })
+        val rootStatus = RootKeepAlive.statusText(context)
+        val rootColor = when {
+            rootStatus == "守护运行中" -> C.GREEN
+            rootStatus == "正在安装…" -> C.GOLD_DEEP
+            rootStatus.contains("失败") || rootStatus.contains("未授权") || rootStatus.contains("缺失") -> C.RED
+            else -> C.INK3
+        }
+        col.addView(TextView(context).apply {
+            text = "后台守护：$rootStatus"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f * Ui.S)
+            setTextColor(rootColor)
+            setPadding(0, dp(3f), 0, 0)
         })
         row.addView(col, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         row.addView(ImageView(context).apply {

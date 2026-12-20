@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# daytally-watch v1
+# daytally-watch v2 (1.4.8)
 # 日刻实时同步看门狗：MIUI 锁屏清理/相机加速把进程杀掉后，自动把 SSE 服务拉回来。
 export PATH=/system/bin:/system/xbin:/vendor/bin:/data/adb/magisk
 LOG=/data/local/tmp/daytally_watch.log
@@ -7,12 +7,14 @@ PKG=com.beike.daytally
 SVC=com.beike.daytally/.sync.SyncPushService
 DISABLE=/data/local/tmp/daytally_watch_disable
 LOCK=/data/local/tmp/daytally_watch.lock
+CFG=/data/data/com.beike.daytally/shared_prefs/ds_sync.xml
 
 # 只允许一个 watchdog：app、BootReceiver、模块 service.sh 可能同时启动，
 # 用目录创建做原子锁，避免多个实例互相抢着拉服务。
 if [ -d "$LOCK" ]; then
   old=$(cat "$LOCK/pid" 2>/dev/null)
-  if [ -n "$old" ] && kill -0 "$old" 2>/dev/null; then
+  if [ -n "$old" ] && [ -r "/proc/$old/cmdline" ] \
+      && tr '\0' ' ' < "/proc/$old/cmdline" | grep -q 'daytally_watch.sh'; then
     exit 0
   fi
   rm -rf "$LOCK"
@@ -31,6 +33,16 @@ while true; do
   i=$((i+1))
   if [ -f "$DISABLE" ]; then
     sleep 10
+    continue
+  fi
+
+  # 没有同步配置时不拉起服务，避免空转重启；保存配置后最多 15 秒进入下一轮检查。
+  if [ ! -r "$CFG" ] || ! grep -q '<string name="base_url">http' "$CFG" 2>/dev/null; then
+    sleep 15
+    continue
+  fi
+  if [ ! -d "/data/data/$PKG" ]; then
+    sleep 30
     continue
   fi
 

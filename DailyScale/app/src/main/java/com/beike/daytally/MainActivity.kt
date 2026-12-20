@@ -174,7 +174,6 @@ class MainActivity : AppCompatActivity() {
         /* 首次打开；从后台回来也补一次。只在 Wi-Fi 下走，避免拿流量去连家里局域网。 */
         SyncManager.request(this, "app_open")
         SyncPushService.start(this)
-        RootKeepAlive.ensure(this)
         SyncJob.schedule(this)
     }
 

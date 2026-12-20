@@ -9,15 +9,15 @@ import android.content.Context
 import android.util.Log
 
 /**
- * 非 root 场景的兜底：每 15 分钟让系统把同步服务和 watchdog 检查一次。
+ * 非 root 场景的兜底：每 15 分钟让系统把同步服务检查一次。
  * 被 force-stop 后 JobScheduler 也会被取消，所以它不能替代 root 守护，
  * 只用于普通系统限制/进程被普通回收后的自愈。
+ * 这里不再调用 RootKeepAlive.ensure：后台任务请求 root 会让 Magisk 后台弹授权提示。
  */
 class SyncJobService : JobService() {
     override fun onStartJob(params: JobParameters?): Boolean {
         SyncPushService.start(this)
         SyncManager.request(this, "job_scheduler")
-        RootKeepAlive.ensure(this)
         jobFinished(params, false)
         return true
     }
